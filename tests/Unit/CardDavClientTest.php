@@ -22,6 +22,7 @@ use Phil\ContactSync\SyncToken;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 use RuntimeException;
 use Symfony\Component\HttpClient\DecoratorTrait;
 use Symfony\Component\HttpClient\MockHttpClient;
@@ -70,7 +71,7 @@ final class CardDavClientTest extends TestCase
 
     public function testAsynchronizationFromATokenListsTheChangesAndTheRemovals(): void
     {
-        $client = $this->client($this->multistatus('<d:response><d:status>HTTP/1.1 404 Not Found</d:status></d:response>', '<d:response><d:href>/books/ada/f.vcf</d:href><d:propstat><d:prop><d:getetag>'."\n".' "5" </d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>', self::changed('a.vcf', '"3"'), '<d:response><d:href>/books/ada/b.vcf</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>', '<d:response><d:href>/books/ada/c.vcf</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>', self::changed('c.vcf', '"4"'), '<d:response><d:href>/books/ada/a.vcf</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>', '<d:response><d:href>/books/ada/d.vcf</d:href><d:propstat><d:prop><d:getetag/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>', '<d:response><d:href>/books/ada/e.vcf</d:href><d:status>BROKEN HTTP/1.1 404</d:status></d:response>', '<d:sync-token>tok&amp;2</d:sync-token>'));
+        $client = $this->client($this->multistatus('<d:response><d:status>HTTP/1.1 404 Not Found</d:status></d:response>', '<d:response><d:href>/books/ada/f.vcf</d:href><d:propstat><d:prop><d:getetag>'."\n".' "5" </d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>', self::changed('a.vcf', '"3"'), '<d:response><d:href>/books/ada/b.vcf</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>', '<d:response><d:href>/books/ada/c.vcf</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>', self::changed('c.vcf', '"4"'), '<d:response><d:href>/books/ada/a.vcf</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>', '<d:response><d:href>/books/ada/d.vcf</d:href><d:propstat><d:prop><d:getetag/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>', '<d:sync-token>tok&amp;2</d:sync-token>'));
 
         $page = $client->changes($this->book(), SyncToken::of('tok<1>"\'&'));
 
@@ -78,6 +79,82 @@ final class CardDavClientTest extends TestCase
         self::assertSame(['/books/ada/b.vcf', '/books/ada/a.vcf'], $page->removed);
         self::assertSame('tok&2', $page->token->value);
         self::assertStringContainsString('<d:sync-token>tok&lt;1&gt;&quot;&apos;&amp;</d:sync-token>', $this->body(0));
+    }
+
+    /**
+     * @return iterable<string, array{string, int}>
+     */
+    public static function failedCards(): iterable
+    {
+        yield 'busy for now' => [self::answered('b.vcf', 'HTTP/1.1 503 Service Unavailable'), 503];
+        yield 'forbidden' => [self::answered('b.vcf', 'HTTP/1.1 403 Forbidden'), 403];
+        yield 'just below a success' => [self::answered('b.vcf', 'HTTP/1.1 199 Early'), 199];
+        yield 'just above a success' => [self::answered('b.vcf', 'HTTP/1.1 300 Multiple Choices'), 300];
+        yield 'its entity tag' => [self::property('b.vcf', '<d:getetag/>', 503), 503];
+        yield 'the first of its failures' => [self::property('b.vcf', '<d:getetag/>', 503, self::propstat('<d:getetag/>', 500)), 503];
+        yield 'the second of its cards' => ['<d:response><d:href>/books/ada/b.vcf</d:href><d:href>/books/ada/c.vcf</d:href><d:status>HTTP/1.1 503 Service Unavailable</d:status></d:response>', 503];
+    }
+
+    #[DataProvider('failedCards')]
+    public function testACardTheServerCouldNotReportFailsTheReport(string $failed, int $status): void
+    {
+        foreach ([[$failed, self::changed('a.vcf', '"1"')], [self::changed('a.vcf', '"1"'), $failed]] as $responses) {
+            try {
+                $this->client($this->multistatus('<d:sync-token>t</d:sync-token>', ...$responses))->changes($this->book(), SyncToken::of('t0'));
+                self::fail('The report was read.');
+            } catch (CardDavError $cardDavError) {
+                self::assertSame([$status, 'one card of a synchronization report'], [$cardDavError->status, $cardDavError->operation]);
+                self::assertStringNotContainsString('b.vcf', $cardDavError->getMessage());
+            }
+        }
+    }
+
+    #[DataProvider('failedBooks')]
+    public function testABookTheServerCouldNotReportFailsTheReport(int $status): void
+    {
+        $this->expectException(CardDavError::class);
+        $this->expectExceptionMessageIs(\sprintf('The CardDAV server answered %d to a synchronization report.', $status));
+
+        $this->client($this->multistatus($this->own($status), '<d:sync-token>t</d:sync-token>'))->changes($this->book());
+    }
+
+    /**
+     * @return iterable<string, array{int}>
+     */
+    public static function failedBooks(): iterable
+    {
+        yield 'busy for now' => [503];
+        yield 'not found' => [404];
+        yield 'just below a success' => [199];
+        yield 'just above a success' => [300];
+    }
+
+    public function testWhatIsNoFailureOfACardIsLeftAside(): void
+    {
+        $page = $this->client($this->multistatus(
+            self::property('a.vcf', '<d:getetag>"1"</d:getetag>', 200, self::propstat('', 418), self::propstat('<d:displayname/>', 503)),
+            self::property('b.vcf', '<d:getetag>"2"</d:getetag>', 299),
+            self::property('folder/', '<d:getetag/>', 404),
+            self::property('', '<d:getetag/>', 403),
+            $this->own(200),
+            $this->own(299),
+            '<d:sync-token>t</d:sync-token>',
+        ))->changes($this->book());
+
+        self::assertSame(['/books/ada/a.vcf' => '"1"', '/books/ada/b.vcf' => '"2"'], $page->changed);
+        self::assertSame([], $page->removed);
+        self::assertFalse($page->truncated);
+    }
+
+    public function testARemovalIsSaidByA404OrA410ForOnePathOrSeveral(): void
+    {
+        $page = $this->client($this->multistatus(
+            self::answered('a.vcf', 'HTTP/1.1  410 Gone'),
+            '<d:response><d:href>/books/ada/b.vcf</d:href><d:href> /books/ada/c.vcf </d:href><d:href/><d:status>HTTP/1.1 404 Not Found</d:status></d:response>',
+            '<d:sync-token>t</d:sync-token>',
+        ))->changes($this->book(), SyncToken::of('t0'));
+
+        self::assertSame(['/books/ada/a.vcf', '/books/ada/b.vcf', '/books/ada/c.vcf'], $page->removed);
     }
 
     public function testATruncatedAnswerSaysSo(): void
@@ -137,8 +214,13 @@ final class CardDavClientTest extends TestCase
         yield 'no token' => [self::document(self::changed('a.vcf', '"1"')), 'the answer holds no valid synchronization token.'];
         yield 'a token with a space' => [self::document('<d:sync-token>a b</d:sync-token>'), 'the answer holds no valid synchronization token.'];
         yield 'a path elsewhere' => [self::document('<d:response><d:href>/books/bob/a.vcf</d:href></d:response>', '<d:sync-token>t</d:sync-token>'), 'a path leaves the address book.'];
+        yield 'a status that cannot be read' => [self::document(self::answered('a.vcf', 'BROKEN HTTP/1.1 404'), '<d:sync-token>t</d:sync-token>'), 'a status cannot be read.'];
+        yield 'a status of the book that cannot be read' => [self::document(self::answered('', '404'), '<d:sync-token>t</d:sync-token>'), 'a status cannot be read.'];
+        yield 'a status of four digits' => [self::document(self::answered('a.vcf', 'HTTP/1.1 2000'), '<d:sync-token>t</d:sync-token>'), 'a status cannot be read.'];
+        yield 'an entity tag without a status' => [self::document('<d:response><d:href>/books/ada/a.vcf</d:href><d:propstat><d:prop><d:getetag>"1"</d:getetag></d:prop></d:propstat></d:response>', '<d:sync-token>t</d:sync-token>'), 'a status cannot be read.'];
         yield 'a DTD' => ['<!DOCTYPE d [<!ENTITY x "y">]><d:multistatus xmlns:d="DAV:"/>', 'the answer declares a DTD.'];
         yield 'a DTD in lowercase' => ['<!doctype d><d:multistatus xmlns:d="DAV:"/>', 'the answer declares a DTD.'];
+        yield 'a DTD in UTF-16' => ["\xFF\xFE".implode("\0", str_split('<!DOCTYPE d [<!ENTITY x "y">]><d:multistatus xmlns:d="DAV:"/>'))."\0", 'the answer declares a DTD.'];
         yield 'an entity' => ['<d:multistatus xmlns:d="DAV:"><!ENTITY x "y"></d:multistatus>', 'the answer declares a DTD.'];
         yield 'not XML' => ['<d:multistatus xmlns:d="DAV:">', 'the answer is not well-formed XML.'];
         yield 'empty' => ['', 'the answer is not well-formed XML.'];
@@ -167,7 +249,7 @@ final class CardDavClientTest extends TestCase
 
     public function testCardsAreReadByTheirPaths(): void
     {
-        $client = $this->client($this->multistatus('<d:response><d:href>/books/ada/a.vcf</d:href><d:propstat><d:prop><d:getetag>"1"</d:getetag><c:address-data>BEGIN:VCARD&#13;'."\n".'END:VCARD&#13;'."\n".'</c:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>', '<d:response><d:href>/books/ada/b%20c.vcf</d:href><d:propstat><d:prop><d:getetag>"2"</d:getetag><c:address-data><![CDATA[BEGIN:VCARD]]></c:address-data></d:prop><d:status>HTTP/1.1 200</d:status></d:propstat></d:response>', '<d:response><d:href>/books/ada/gone.vcf</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>', '<d:response><d:href>/books/ada/no-data.vcf</d:href><d:propstat><d:prop><d:getetag>"3"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><c:address-data>x</c:address-data></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat></d:response>', '<d:response><d:href>/books/ada/no-tag.vcf</d:href><d:propstat><d:prop><c:address-data>x</c:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>', '<d:response xmlns:card="urn:ietf:params:xml:ns:carddav"><d:href>/books/ada/d.vcf</d:href><d:propstat><d:prop><d:getetag>"4"</d:getetag><card:address-data> BEGIN:VCARD </card:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>'));
+        $client = $this->client($this->multistatus('<d:response><d:href>/books/ada/a.vcf</d:href><d:propstat><d:prop><d:getetag>"1"</d:getetag><c:address-data>BEGIN:VCARD&#13;'."\n".'END:VCARD&#13;'."\n".'</c:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>', '<d:response><d:href>/books/ada/b%20c.vcf</d:href><d:propstat><d:prop><d:getetag>"2"</d:getetag><c:address-data><![CDATA[BEGIN:VCARD]]></c:address-data></d:prop><d:status>HTTP/1.1 200</d:status></d:propstat></d:response>', '<d:response><d:href>/books/ada/gone.vcf</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>', '<d:response><d:href>/books/ada/no-data.vcf</d:href><d:propstat><d:prop><d:getetag>"3"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>', '<d:response><d:href>/books/ada/no-tag.vcf</d:href><d:propstat><d:prop><c:address-data>x</c:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>', '<d:response xmlns:card="urn:ietf:params:xml:ns:carddav"><d:href>/books/ada/d.vcf</d:href><d:propstat><d:prop><d:getetag>"4"</d:getetag><card:address-data> BEGIN:VCARD </card:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>'));
 
         $cards = $client->cards($this->book(), ['/books/ada/a.vcf', '/books/ada/b%20c.vcf', 'https://dav.example.com/books/ada/x&y.vcf']);
 
@@ -267,7 +349,7 @@ final class CardDavClientTest extends TestCase
             $this->multistatus(...[...array_map(static fn (string $path): string => self::changed($path, '"1"'), $paths), self::changed('gone.vcf', '"1"'), $this->removed('old.vcf'), $this->own(507), '<d:sync-token>t1</d:sync-token>']),
             $this->multistatus($this->removed('gone.vcf'), self::changed('old.vcf', '"2"'), self::changed('c1.vcf', '"3"'), '<d:sync-token>t2</d:sync-token>'),
             $this->multistatus(...array_map(static fn (string $path): string => self::card($path, '"9"'), \array_slice($paths, 0, 50))),
-            $this->multistatus(self::card('old.vcf', '"9"')),
+            $this->multistatus(self::card('old.vcf', '"9"'), $this->removed('c51.vcf')),
         );
 
         $pull = $client->pull($this->book(), SyncToken::of('t0'));
@@ -283,6 +365,115 @@ final class CardDavClientTest extends TestCase
         self::assertSame(50, substr_count($this->body(2), '<d:href>'));
         self::assertSame('<d:href>/books/ada/c51.vcf</d:href><d:href>/books/ada/old.vcf</d:href>', substr($this->body(3), (int) strpos($this->body(3), '<d:href>'), -\strlen('</c:addressbook-multiget>')));
         self::assertSame('/books/ada/old.vcf', $pull->cards[50]->href);
+    }
+
+    /**
+     * @return iterable<string, array{string, int, string}>
+     */
+    public static function failedReadings(): iterable
+    {
+        yield 'busy for now' => [self::answered('b.vcf', 'HTTP/1.1 503 Service Unavailable'), 503, 'one card of a multiget report'];
+        yield 'its address data' => [self::property('b.vcf', '<d:getetag>"1"</d:getetag>', 200, self::propstat('<c:address-data/>', 503)), 503, 'one card of a multiget report'];
+        yield 'an answer cut by the server' => [self::answered('', 'HTTP/1.1 507 Insufficient Storage'), 507, 'a multiget report'];
+        yield 'nothing said of it' => ['', 207, 'a multiget report'];
+        yield 'no entity tag' => [self::property('b.vcf', '<c:address-data>x</c:address-data>', 200), 207, 'a multiget report'];
+    }
+
+    /**
+     * The card is neither read nor removed: the pull fails, and the token of before gives it once the server can.
+     */
+    #[DataProvider('failedReadings')]
+    public function testACardTheServerCouldNotGiveIsNeverCountedAsRemoved(string $failed, int $status, string $operation): void
+    {
+        $changes = $this->multistatus(self::changed('a.vcf', '"1"'), self::changed('b.vcf', '"1"'), '<d:sync-token>t1</d:sync-token>');
+        $client = $this->client(
+            $changes,
+            $this->multistatus(self::card('a.vcf', '"1"'), $failed),
+            clone $changes,
+            $this->multistatus(self::card('a.vcf', '"1"'), self::card('b.vcf', '"1"')),
+        );
+
+        try {
+            $client->pull($this->book(), SyncToken::of('t0'));
+            self::fail('The cards were read.');
+        } catch (CardDavError $cardDavError) {
+            self::assertSame([$status, $operation], [$cardDavError->status, $cardDavError->operation]);
+            self::assertStringNotContainsString('b.vcf', $cardDavError->getMessage());
+        }
+
+        $pull = $client->pull($this->book(), SyncToken::of('t0'));
+        self::assertSame(['/books/ada/a.vcf', '/books/ada/b.vcf'], array_column($pull->cards, 'href'));
+        self::assertSame([], $pull->removed);
+    }
+
+    public function testACardWhosePropertiesComeApartIsRead(): void
+    {
+        foreach ([['<d:getetag>"1"</d:getetag>', '<c:address-data>BEGIN:VCARD</c:address-data>'], ['<c:address-data>BEGIN:VCARD</c:address-data>', '<d:getetag>"1"</d:getetag>']] as [$first, $second]) {
+            $cards = $this->client($this->multistatus(self::property('a.vcf', $first, 200, self::propstat($second, 200))))->cards($this->book(), ['/books/ada/a.vcf']);
+
+            self::assertEquals([new RemoteCard('/books/ada/a.vcf', '"1"', 'BEGIN:VCARD')], $cards);
+        }
+    }
+
+    public function testACardMissingFromTheAnswerIsSaidSo(): void
+    {
+        $this->expectException(CardDavError::class);
+        $this->expectExceptionMessageIs('The CardDAV server answered a multiget report with what cannot be read: a card asked for is missing from the answer.');
+
+        $this->client($this->multistatus(self::changed('a.vcf', '"1"'), '<d:sync-token>t1</d:sync-token>'), $this->multistatus())->pull($this->book());
+    }
+
+    public function testAFailureInTheLastBatchFailsThePull(): void
+    {
+        [$page, $batch] = $this->fiftyOneCards();
+
+        $this->expectException(CardDavError::class);
+        $this->expectExceptionMessageIs('The CardDAV server answered 503 to one card of a multiget report.');
+
+        $this->client($page, $batch, $this->multistatus(self::answered('c51.vcf', 'HTTP/1.1 503 Service Unavailable')))->pull($this->book());
+    }
+
+    public function testACardTheServerSaysIsGoneWhenItIsReadIsRemoved(): void
+    {
+        $names = ['kept.vcf', 'not-found.vcf', 'gone.vcf', 'no-data.vcf', 'twice.vcf'];
+        $pull = $this->client(
+            $this->multistatus(...[...array_map(static fn (string $name): string => self::changed($name, '"1"'), $names), '<d:sync-token>t1</d:sync-token>']),
+            $this->multistatus(
+                self::card('kept.vcf', '"1"'),
+                $this->removed('not-found.vcf'),
+                self::answered('gone.vcf', 'HTTP/1.1 410 Gone'),
+                self::property('no-data.vcf', '<d:getetag>"1"</d:getetag>', 200, self::propstat('<c:address-data/>', 404)),
+                $this->removed('twice.vcf'),
+                self::card('twice.vcf', '"1"'),
+                $this->removed('unasked.vcf'),
+            ),
+        )->pull($this->book());
+
+        self::assertSame(['/books/ada/kept.vcf', '/books/ada/twice.vcf'], array_column($pull->cards, 'href'));
+        self::assertSame(['/books/ada/not-found.vcf', '/books/ada/gone.vcf', '/books/ada/no-data.vcf'], $pull->removed);
+    }
+
+    public function testAPathEscapedOtherwiseIsTheSameCard(): void
+    {
+        $pull = $this->client(
+            $this->multistatus(self::changed('ada%40example.vcf', '"1"'), self::changed('bob%40example.vcf', '"1"'), '<d:sync-token>t1</d:sync-token>'),
+            $this->multistatus(self::card('ada@example.vcf', '"1"'), $this->removed('bob@example.vcf')),
+        )->pull($this->book());
+
+        self::assertCount(1, $pull->cards);
+        self::assertSame(['/books/ada/bob%40example.vcf'], $pull->removed, 'under the path the application knows');
+    }
+
+    public function testCardsLeavesOutWhatTheAnswerDoesNotGiveButNotAFailure(): void
+    {
+        $asked = ['/books/ada/a.vcf', '/books/ada/b.vcf'];
+
+        self::assertCount(1, $this->client($this->multistatus(self::card('a.vcf', '"1"')))->cards($this->book(), $asked), 'nothing said of the other');
+
+        $this->expectException(CardDavError::class);
+        $this->expectExceptionMessageIs('The CardDAV server answered 403 to one card of a multiget report.');
+
+        $this->client($this->multistatus(self::card('a.vcf', '"1"'), self::property('b.vcf', '<c:address-data/>', 403)))->cards($this->book(), $asked);
     }
 
     public function testAPullStopsAtTheClientsLimit(): void
@@ -313,6 +504,92 @@ final class CardDavClientTest extends TestCase
         ], 5)->pull($this->book());
 
         self::assertSame(['/books/ada/first.vcf', '/books/ada/a.vcf', '/books/ada/b.vcf'], $pull->removed);
+    }
+
+    public function testAPagePastTheLimitsIsLeftToTheNextPull(): void
+    {
+        $first = $this->multistatus(self::changed('a.vcf', '"1"'), $this->removed('b.vcf'), $this->own(507), '<d:sync-token>t1</d:sync-token>');
+        $second = $this->multistatus(self::changed('c.vcf', '"1"'), $this->removed('d.vcf'), '<d:sync-token>t2</d:sync-token>');
+        // Two paths on each page, and the entity tag of the change.
+        $weight = 2 * (2 * \strlen(self::BOOK.'a.vcf') + 3);
+
+        foreach ([['maxCards' => 3], ['maxBytes' => $weight - 1]] as $limits) {
+            $pull = $this->limited([$first, $second, $this->multistatus(self::card('a.vcf', '"1"'))], ...$limits)->pull($this->book());
+
+            self::assertFalse($pull->complete);
+            self::assertSame('t1', $pull->token->value);
+            self::assertSame(['/books/ada/a.vcf'], array_column($pull->cards, 'href'));
+            self::assertSame(['/books/ada/b.vcf'], $pull->removed);
+        }
+
+        $pull = $this->limited([$first, $second, $this->multistatus(self::card('a.vcf', '"1"'), self::card('c.vcf', '"1"'))], maxCards: 4)->pull($this->book());
+        self::assertTrue($pull->complete);
+        self::assertSame('t2', $pull->token->value);
+        self::assertCount(2, $pull->cards);
+    }
+
+    public function testAFirstPagePastTheLimitsIsAnError(): void
+    {
+        $page = $this->multistatus(self::changed('a.vcf', '"1"'), $this->removed('b.vcf'), '<d:sync-token>t1</d:sync-token>');
+        $weight = 2 * \strlen(self::BOOK.'a.vcf') + 3;
+        $refused = [];
+
+        foreach ([null, SyncToken::of('t0')] as $token) {
+            foreach ([['maxCards' => 1], ['maxBytes' => $weight - 1]] as $limits) {
+                try {
+                    $this->limited([$page], ...$limits)->pull($this->book(), $token);
+                } catch (CardDavError $cardDavError) {
+                    $refused[] = $cardDavError->operation;
+                    self::assertSame(207, $cardDavError->status);
+                    self::assertStringNotContainsString('a.vcf', $cardDavError->getMessage());
+                }
+            }
+        }
+
+        self::assertSame(array_fill(0, 4, 'a synchronization report'), $refused);
+        self::assertSame('t1', $this->limited([$page, $this->multistatus($this->removed('a.vcf'))], maxCards: 2, maxBytes: $weight)->pull($this->book())->token->value);
+    }
+
+    public function testTheCardsAreCountedBatchAfterBatchEvenThoseNotAskedFor(): void
+    {
+        [$page, $batch, $last] = $this->fiftyOneCards();
+        $more = $this->multistatus(self::card('c51.vcf', '"1"'), self::card('unasked.vcf', '"1"'));
+
+        self::assertCount(51, $this->limited([$page, $batch, $last], maxCards: 51)->pull($this->book())->cards);
+        self::assertCount(52, $this->limited([$page, $batch, $more], maxCards: 52)->pull($this->book())->cards);
+
+        $this->expectException(CardDavError::class);
+        $this->expectExceptionMessageIs('The CardDAV server answered a multiget report with more than one pull gathers, 51 cards or 67108864 bytes: read the address book page by page with changes() and cards(), or raise the limits.');
+
+        $this->limited([$page, $batch, $more], maxCards: 51)->pull($this->book());
+    }
+
+    public function testTheBytesOfTheCardsAreCountedOverTheWholePull(): void
+    {
+        $answers = $this->fiftyOneCards();
+        $cards = $this->limited($answers)->pull($this->book())->cards;
+        $weight = array_sum(array_map(static fn (RemoteCard $card): int => \strlen($card->href.$card->etag.$card->vcard), $cards));
+
+        self::assertCount(51, $this->limited($answers, maxBytes: $weight)->pull($this->book())->cards);
+
+        $this->expectException(CardDavError::class);
+        $this->limited($answers, maxBytes: $weight - 1)->pull($this->book());
+    }
+
+    public function testTheLimitsOfAPullHaveDefaultsAndAreAtLeastOne(): void
+    {
+        $parameters = new ReflectionMethod(CardDavClient::class, '__construct')->getParameters();
+        self::assertSame([20, 50_000, 67_108_864], [$parameters[1]->getDefaultValue(), $parameters[2]->getDefaultValue(), $parameters[3]->getDefaultValue()]);
+        $this->limited([], maxCards: 1, maxBytes: 1);
+
+        foreach ([['maxCards' => 0], ['maxBytes' => 0]] as $limits) {
+            try {
+                $this->limited([], ...$limits);
+                self::fail('A limit of 0 is accepted.');
+            } catch (InvalidArgumentException $invalidArgumentException) {
+                self::assertSame('A pull gathers one card and one byte or more.', $invalidArgumentException->getMessage());
+            }
+        }
     }
 
     public function testAPullOfOnePageReadsOnce(): void
@@ -379,6 +656,21 @@ final class CardDavClientTest extends TestCase
         $outcome = $this->client(new MockResponse('', ['http_code' => 412]), $this->multistatus($this->removed('a.vcf')))->save($this->book(), '/books/ada/a.vcf', 'OURS', '"7"');
 
         self::assertEquals(new Conflict('/books/ada/a.vcf', 'OURS', null), $outcome);
+    }
+
+    public function testAConflictOnACardTheServerLeavesOutOfItsAnswer(): void
+    {
+        $outcome = $this->client(new MockResponse('', ['http_code' => 412]), $this->multistatus())->save($this->book(), '/books/ada/a.vcf', 'OURS', '"7"');
+
+        self::assertEquals(new Conflict('/books/ada/a.vcf', 'OURS', null), $outcome);
+    }
+
+    public function testAConflictWhoseOtherVersionCannotBeReadIsAnError(): void
+    {
+        $this->expectException(CardDavError::class);
+        $this->expectExceptionMessageIs('The CardDAV server answered 503 to one card of a multiget report.');
+
+        $this->client(new MockResponse('', ['http_code' => 412]), $this->multistatus(self::answered('a.vcf', 'HTTP/1.1 503 Service Unavailable')))->save($this->book(), '/books/ada/a.vcf', 'OURS', '"7"');
     }
 
     public function testARefusedWriteIsAnError(): void
@@ -517,6 +809,28 @@ final class CardDavClientTest extends TestCase
     }
 
     /**
+     * @param list<MockResponse> $responses
+     */
+    private function limited(array $responses, int $maxCards = 50_000, int $maxBytes = 67_108_864): CardDavClient
+    {
+        return new CardDavClient(new MockHttpClient($responses), maxCards: $maxCards, maxBytes: $maxBytes);
+    }
+
+    /**
+     * @return array{MockResponse, MockResponse, MockResponse} a page of 51 changes, then their cards in two batches
+     */
+    private function fiftyOneCards(): array
+    {
+        $paths = array_map(static fn (int $index): string => 'c'.$index.'.vcf', range(1, 51));
+
+        return [
+            $this->multistatus(...[...array_map(static fn (string $path): string => self::changed($path, '"1"'), $paths), '<d:sync-token>t1</d:sync-token>']),
+            $this->multistatus(...array_map(static fn (string $path): string => self::card($path, '"1"'), \array_slice($paths, 0, 50))),
+            $this->multistatus(self::card('c51.vcf', '"1"')),
+        ];
+    }
+
+    /**
      * @return array<mixed>
      */
     private function headers(int $index): array
@@ -558,6 +872,21 @@ final class CardDavClientTest extends TestCase
     private static function card(string $path, string $etag): string
     {
         return '<d:response><d:href>'.self::BOOK.$path.'</d:href><d:propstat><d:prop><d:getetag>'.$etag.'</d:getetag><c:address-data>BEGIN:VCARD '.$path.'</c:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>';
+    }
+
+    private static function answered(string $path, string $line): string
+    {
+        return '<d:response><d:href>'.self::BOOK.$path.'</d:href><d:status>'.$line.'</d:status></d:response>';
+    }
+
+    private static function property(string $path, string $property, int $status, string ...$others): string
+    {
+        return '<d:response><d:href>'.self::BOOK.$path.'</d:href>'.self::propstat($property, $status).implode('', $others).'</d:response>';
+    }
+
+    private static function propstat(string $property, int $status): string
+    {
+        return '<d:propstat><d:prop>'.$property.'</d:prop><d:status>HTTP/1.1 '.$status.' Status</d:status></d:propstat>';
     }
 
     private function removed(string $path): string

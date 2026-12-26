@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=95cb80240500253d072d00dcaa1e77043926099255cfc0a43e1d1d1180a58cac -->
+<!-- phil-dev source-sha256=7b953e704d9ec07356eb908ad2953174ac7f8b47f3cd052373291619a9d6cff0 -->
 # Journal des modifications
 
 [English](CHANGELOG.md)
@@ -6,6 +6,31 @@
 Tous les changements notables de `phil/contact-sync` seront consignés dans ce fichier.
 
 Les mises à jour devraient suivre les principes de [Keep a CHANGELOG](https://keepachangelog.com/).
+
+## 0.1.3-alpha - 2026-12-26
+
+### Sécurité
+
+- Un tirage réunissait vingt pages de changements et chaque fiche qu'un serveur donnait en réponse, demandée ou non,
+  sans borne sur le tout : un serveur hostile pouvait remplir la mémoire. `CardDavClient` gagne `maxCards`, 50 000 par
+  défaut, et `maxBytes`, 64 Mio par défaut. Une page qui les dépasse est laissée au tirage suivant, `complete` valant
+  false ; une première page ou des fiches qui les dépassent lèvent `CardDavError`. Un carnet dont les fiches contiennent
+  davantage, de grandes photos par exemple, demande un `maxBytes` plus haut (audit P-48).
+- Le type de document d'une réponse CardDAV écrit en UTF-16 ou en UTF-32 est refusé aussi : il échappait au contrôle,
+  qui cherche `<!DOCTYPE` dans les octets, et une entité de 100 ko nommée 5 000 fois donnait 500 Mo de texte.
+
+### Corrigé
+
+- Un échec passager d'une seule fiche dans une réponse CardDAV (un `503` dans un `207`) était lu comme un retrait par
+  `pull()`, et ignoré par `changes()`, avec le nouveau jeton dans les deux cas : l'application supprimait un contact qui
+  existait encore, ou manquait son changement pour de bon. Un retrait est maintenant un `404` ou un `410` de la fiche.
+  Pour tout autre échec, `pull()`, `changes()`, `cards()` et `save()`, quand il lit l'autre version d'un conflit, lèvent
+  `CardDavError` avec le statut de la fiche, et le jeton d'avant reste bon. `pull()` lève aussi quand la réponse ne dit
+  rien d'une fiche demandée. Un appel qui réussissait sur une telle réponse lève maintenant une exception déjà
+  documentée.
+- `changes()` lit un `410` comme un retrait, comme il lit un `404`, et chaque chemin d'une réponse qui en groupe
+  plusieurs.
+- Une fiche demandée en `%40` et rendue en `@` n'est plus à la fois lue et comptée comme retirée.
 
 ## 0.1.2-alpha - 2026-12-18
 

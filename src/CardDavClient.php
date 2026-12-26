@@ -28,17 +28,31 @@ final readonly class CardDavClient
     /** The paths read by one `addressbook-multiget` report. */
     public const int BATCH = 50;
 
+    /**
+     * @param int $maxPages the pages of changes one pull reads
+     * @param int $maxCards the changes and removals one pull gathers, and the cards it reads
+     * @param int $maxBytes the bytes one pull gathers of the changes, and of the cards
+     *
+     * @throws InvalidArgumentException when one is below 1
+     */
     public function __construct(
         private HttpClientInterface $client,
         private int $maxPages = 20,
+        private int $maxCards = 50_000,
+        private int $maxBytes = 67_108_864,
     ) {
         if ($maxPages < 1) {
             throw new InvalidArgumentException('A pull reads one page of changes or more.');
         }
+
+        if (min($maxCards, $maxBytes) < 1) {
+            throw new InvalidArgumentException('A pull gathers one card and one byte or more.');
+        }
     }
 
     /**
-     * One page of the changes since `token`, or of every card without one.
+     * One page of the changes since `token`, or of every card without one. A card is removed when the server says so,
+     * by a `404` or a `410`; any other failure of one card fails the report, whose token would skip its change.
      *
      * @throws InvalidSyncToken when the server no longer knows the token
      * @throws CardDavError     when the server refuses, fails, is not reached, or answers with something else
@@ -70,12 +84,20 @@ final readonly class CardDavClient
             }
 
             if ($book->path === $href) {
-                $truncated = $truncated || 507 === $response['status'];
-            } elseif (404 === $response['status']) {
-                $removed[] = $href;
-                unset($changed[$href]);
+                $own = $response['status'];
+
+                if (507 === $own) {
+                    $truncated = true;
+                } elseif (null !== $own && !Multistatus::isSuccess($own)) {
+                    throw $this->failed($operation, $own, $status);
+                }
+            } elseif (null !== $response['failure']) {
+                throw $this->failed($operation, $response['failure'], $status, 'one card of ');
             } elseif (null !== $response['etag']) {
                 $changed[$href] = $response['etag'];
+            } elseif ($response['gone']) {
+                $removed[] = $href;
+                unset($changed[$href]);
             }
         }
 
@@ -89,7 +111,8 @@ final readonly class CardDavClient
     }
 
     /**
-     * The cards at these paths, as the server holds them now; a path the server no longer has is left out.
+     * The cards at these paths, as the server holds them now; a path the server no longer has, or says nothing of, is
+     * left out. Left out is not removed: `changes()` says what was removed.
      *
      * @param list<string> $hrefs at most `BATCH` paths of the address book
      *
@@ -99,70 +122,52 @@ final readonly class CardDavClient
      */
     public function cards(AddressBook $book, array $hrefs): array
     {
-        if ([] === $hrefs) {
-            return [];
-        }
-
-        if (\count($hrefs) > self::BATCH) {
-            throw new InvalidArgumentException(\sprintf('A report reads %d cards at most.', self::BATCH));
-        }
-
-        $operation = 'a multiget report';
-        $paths = implode('', array_map(static fn (string $href): string => '<d:href>'.self::xml(self::own($book, $href)).'</d:href>', $hrefs));
-        $body = '<?xml version="1.0" encoding="utf-8"?><c:addressbook-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><d:getetag/><c:address-data/></d:prop>'.$paths.'</c:addressbook-multiget>';
-        [$status, $answer] = $this->exchange($book, 'REPORT', $book->path, $operation, ['Depth' => '1'], $body);
-
-        if (207 !== $status) {
-            throw CardDavError::answered($operation, $status);
-        }
-
-        $cards = [];
-
-        foreach ($this->multistatus($answer, $operation, $status)->responses() as $response) {
-            $href = $book->href($response['href']);
-
-            if (null === $href) {
-                throw CardDavError::malformed($operation, $status, 'a path leaves the address book.');
-            }
-
-            if (null !== $response['etag'] && null !== $response['data']) {
-                $cards[] = new RemoteCard($href, $response['etag'], $response['data']);
-            }
-        }
-
-        return $cards;
+        return [] === $hrefs ? [] : $this->multiget($book, $hrefs)[0];
     }
 
     /**
      * Everything that changed since `token`, or every card without one: page after page while the server truncates
-     * its answer, up to the client's limit, then the changed cards read whole, `BATCH` at a time. A card removed
-     * between the two steps is counted as removed.
+     * its answer, up to the client's limits, then the changed cards read whole, `BATCH` at a time. A card the server
+     * says is gone between the two steps is counted as removed; one it fails to give, or says nothing of, fails the
+     * pull, and pulling again from the same token asks for it again.
      *
      * @throws InvalidSyncToken when the server no longer knows the token
-     * @throws CardDavError     when the server refuses, fails, is not reached, or answers with something else
+     * @throws CardDavError     when the server refuses, fails, is not reached, or answers with something else, when it
+     *                          fails for one card, or when the first page or the cards are beyond the client's limits
      */
     public function pull(AddressBook $book, ?SyncToken $token = null): Pull
     {
         $changed = [];
         $removed = [];
         $page = 0;
+        $entries = 0;
+        $bytes = 0;
 
         do {
             $changes = $this->changes($book, $token);
+            $entries += \count($changes->changed) + \count($changes->removed);
+            $bytes += self::weigh(array_keys($changes->changed)) + self::weigh($changes->changed) + self::weigh($changes->removed);
+
+            if ($entries > $this->maxCards || $bytes > $this->maxBytes) {
+                if (!$token instanceof SyncToken || 0 === $page) {
+                    throw CardDavError::beyond('a synchronization report', $this->maxCards, $this->maxBytes);
+                }
+
+                // The token of the page before asks for this one again.
+                $complete = false;
+
+                break;
+            }
+
             $token = $changes->token;
+            $complete = !$changes->truncated;
             $changed = array_diff_key($changed, array_flip($changes->removed)) + $changes->changed;
             $removed = [...array_diff($removed, array_keys($changes->changed)), ...$changes->removed];
-        } while ($changes->truncated && ++$page < $this->maxPages);
+        } while (!$complete && ++$page < $this->maxPages);
 
-        $cards = [];
+        [$cards, $gone] = $this->changedCards($book, array_keys($changed));
 
-        foreach (array_chunk(array_keys($changed), self::BATCH) as $batch) {
-            $cards = [...$cards, ...$this->cards($book, $batch)];
-        }
-
-        $read = array_map(static fn (RemoteCard $card): string => $card->href, $cards);
-
-        return new Pull($cards, array_values(array_unique([...$removed, ...array_diff(array_keys($changed), $read)])), $token, !$changes->truncated);
+        return new Pull($cards, array_values(array_unique([...$removed, ...$gone])), $token, $complete);
     }
 
     /**
@@ -207,6 +212,92 @@ final readonly class CardDavClient
             412 => DeleteOutcome::Conflict,
             default => throw CardDavError::answered($operation, $status),
         };
+    }
+
+    /**
+     * @param list<string> $hrefs
+     *
+     * @return array{list<RemoteCard>, list<string>, bool} the cards, the paths asked for that gave none, and whether the
+     *                                                     server says that each of those is gone
+     */
+    private function multiget(AddressBook $book, array $hrefs): array
+    {
+        if (\count($hrefs) > self::BATCH) {
+            throw new InvalidArgumentException(\sprintf('A report reads %d cards at most.', self::BATCH));
+        }
+
+        $operation = 'a multiget report';
+        $hrefs = array_map(static fn (string $href): string => self::own($book, $href), $hrefs);
+        $paths = implode('', array_map(static fn (string $href): string => '<d:href>'.self::xml($href).'</d:href>', $hrefs));
+        $body = '<?xml version="1.0" encoding="utf-8"?><c:addressbook-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><d:getetag/><c:address-data/></d:prop>'.$paths.'</c:addressbook-multiget>';
+        [$status, $answer] = $this->exchange($book, 'REPORT', $book->path, $operation, ['Depth' => '1'], $body);
+
+        if (207 !== $status) {
+            throw CardDavError::answered($operation, $status);
+        }
+
+        $cards = [];
+        $read = [];
+        $gone = [];
+
+        foreach ($this->multistatus($answer, $operation, $status)->responses() as $response) {
+            $href = $book->href($response['href']);
+
+            if (null === $href) {
+                throw CardDavError::malformed($operation, $status, 'a path leaves the address book.');
+            }
+
+            if (null !== $response['failure']) {
+                throw $this->failed($operation, $response['failure'], $status, $book->path === $href ? '' : 'one card of ');
+            }
+
+            // A server may escape a path otherwise than it was asked, `@` for `%40`.
+            $path = rawurldecode($href);
+
+            if (null !== $response['etag'] && null !== $response['data']) {
+                $cards[] = new RemoteCard($href, $response['etag'], $response['data']);
+                $read[$path] = $href;
+            } elseif ($response['gone']) {
+                $gone[$path] = $href;
+            }
+        }
+
+        $left = array_diff_key(array_combine(array_map(rawurldecode(...), $hrefs), $hrefs), $read);
+
+        return [$cards, array_values($left), [] === array_diff_key($left, $gone)];
+    }
+
+    /**
+     * The cards at these paths, counted batch after batch: a server may answer with more than it was asked for.
+     *
+     * @param list<string> $hrefs
+     *
+     * @return array{list<RemoteCard>, list<string>} the cards, and the paths the server says hold none
+     */
+    private function changedCards(AddressBook $book, array $hrefs): array
+    {
+        $cards = [];
+        $gone = [];
+        $bytes = 0;
+
+        foreach (array_chunk($hrefs, self::BATCH) as $batch) {
+            [$read, $without, $allGone] = $this->multiget($book, $batch);
+
+            if (!$allGone) {
+                throw CardDavError::malformed('a multiget report', 207, 'a card asked for is missing from the answer.');
+            }
+
+            $bytes += array_sum(array_map(static fn (RemoteCard $card): int => self::weigh([$card->href, $card->etag, $card->vcard]), $read));
+
+            if (\count($cards) + \count($read) > $this->maxCards || $bytes > $this->maxBytes) {
+                throw CardDavError::beyond('a multiget report', $this->maxCards, $this->maxBytes);
+            }
+
+            array_push($cards, ...$read);
+            array_push($gone, ...$without);
+        }
+
+        return [$cards, $gone];
     }
 
     /**
@@ -258,6 +349,14 @@ final readonly class CardDavClient
         }
     }
 
+    /**
+     * @param int $failure the status of one path in an answer of status `status`, 0 when it cannot be read
+     */
+    private function failed(string $operation, int $failure, int $status, string $of = ''): CardDavError
+    {
+        return 0 === $failure ? CardDavError::malformed($operation, $status, 'a status cannot be read.') : CardDavError::answered($of.$operation, $failure);
+    }
+
     private function isTokenError(string $answer): bool
     {
         try {
@@ -279,6 +378,14 @@ final readonly class CardDavClient
         }
 
         return $own;
+    }
+
+    /**
+     * @param array<string> $texts
+     */
+    private static function weigh(array $texts): int
+    {
+        return array_sum(array_map(\strlen(...), $texts));
     }
 
     private static function xml(string $text): string

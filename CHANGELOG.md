@@ -6,6 +6,29 @@ All notable changes to `phil/contact-sync` will be documented in this file.
 
 Updates should follow the [Keep a CHANGELOG](https://keepachangelog.com/) principles.
 
+## 0.1.3-alpha - 2026-12-26
+
+### Security
+
+- A pull gathered twenty pages of changes and every card a server answered with, asked for or not, without a bound over
+  the whole: a hostile server could fill the memory. `CardDavClient` gains `maxCards`, 50 000 by default, and `maxBytes`,
+  64 MiB by default. A page past them is left to the next pull, `complete` being false; a first page past them, or cards
+  past them, throw `CardDavError`. A book whose cards hold more, large photos for example, needs a higher `maxBytes`
+  (audit P-48).
+- The document type of a CardDAV answer written in UTF-16 or UTF-32 is refused too: it escaped the check, which looks
+  for `<!DOCTYPE` in the bytes, and an entity of 100 KB named 5,000 times gave 500 MB of text.
+
+### Fixed
+
+- A passing failure of one card in a CardDAV answer (a `503` in a `207`) was read as a removal by `pull()`, and as
+  nothing by `changes()`, with the new token in both cases: the application deleted a contact that still existed, or
+  missed its change for good. A removal is now a `404` or a `410` of the card. For any other failure `pull()`,
+  `changes()`, `cards()` and `save()`, when it reads the other version of a conflict, throw `CardDavError` with the
+  status of the card, and the token of before stays good. `pull()` also throws when the answer says nothing of a card it
+  asked for. A call that used to succeed on such an answer now throws an exception it already documents.
+- `changes()` reads a `410` as a removal, as it reads a `404`, and every path of a response that groups several.
+- A card asked for as `%40` and answered as `@` is no longer both read and counted as removed.
+
 ## 0.1.2-alpha - 2026-12-18
 
 ### Changed
