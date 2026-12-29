@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=7b953e704d9ec07356eb908ad2953174ac7f8b47f3cd052373291619a9d6cff0 -->
+<!-- phil-dev source-sha256=68c417f1e921566c2692279cfa12e21b2884e9c9b039728af6a5fca1d2ff3a0b -->
 # Journal des modifications
 
 [English](CHANGELOG.md)
@@ -6,6 +6,15 @@
 Tous les changements notables de `phil/contact-sync` seront consignés dans ce fichier.
 
 Les mises à jour devraient suivre les principes de [Keep a CHANGELOG](https://keepachangelog.com/).
+
+## 0.1.4-alpha - 2026-12-29
+
+### Corrigé
+
+- La fiche d'un organisme, `KIND:org`, était lue comme celle d'une personne du même nom, et réécrite sur le serveur avec
+  `KIND:individual`. `FN`, sinon `ORG`, est maintenant son `organization` ; un `ORG` différent de `FN`, et un `N`, sont
+  gardés tels quels, avec une notice. Une fiche déjà importée comme une personne ne se répare pas d'elle-même :
+  relisez-la du serveur.
 
 ## 0.1.3-alpha - 2026-12-26
 
